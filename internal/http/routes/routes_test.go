@@ -3115,3 +3115,280 @@ func TestListScheduleGroups(t *testing.T) {
 		}
 	})
 }
+
+func TestLinkScheduleGroups(t *testing.T) {
+	dbConn := initTestDB(t)
+	if dbConn == nil {
+		return
+	}
+	defer dbConn.Close()
+
+	app := fiber.New()
+	mockAuth := func(c fiber.Ctx) error {
+		return c.Next()
+	}
+
+	routes.RegisterPublic(app, routes.Deps{
+		DB:          dbConn,
+		AuthHandler: mockAuth,
+		Subsystem:   subsysteroutes.Config{},
+	})
+
+	ctx := context.Background()
+
+	insertSchedule := func(subID, schID, name string, configIdx int) {
+		t.Helper()
+		_, err := dbConn.Pool.Exec(ctx, `
+			INSERT INTO pc_schedules (id, subscriber_id, config_index, name, enabled, action_type, target_kind, start_minute, stop_minute, weekdays, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, true, 'BLOCK', 'INTERNET', 60, 120, ARRAY[0,1,2,3,4,5,6]::smallint[], now(), now())
+		`, schID, subID, configIdx, name)
+		if err != nil {
+			t.Fatalf("failed to insert test schedule: %v", err)
+		}
+	}
+
+	insertGroup := func(subID, grpID, name string, configIdx int) {
+		t.Helper()
+		_, err := dbConn.Pool.Exec(ctx, `
+			INSERT INTO pc_groups (id, subscriber_id, config_index, name, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, now(), now())
+		`, grpID, subID, configIdx, name)
+		if err != nil {
+			t.Fatalf("failed to insert test group: %v", err)
+		}
+	}
+
+	insertDevice := func(subID, grpID, mac string) {
+		t.Helper()
+		_, err := dbConn.Pool.Exec(ctx, `
+			INSERT INTO pc_group_devices (subscriber_id, group_id, client_mac, created_at, updated_at)
+			VALUES ($1, $2, $3::macaddr, now(), now())
+		`, subID, grpID, mac)
+		if err != nil {
+			t.Fatalf("failed to insert test device: %v", err)
+		}
+	}
+
+	doPost := func(subID, schID, payload string) (int, []byte) {
+		t.Helper()
+		url := fmt.Sprintf("/api/v1/subscribers/%s/schedules/%s/groups", subID, schID)
+		req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("failed to execute POST request: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read response body: %v", err)
+		}
+		return resp.StatusCode, body
+	}
+
+	doGet := func(subID, schID string) (int, []byte) {
+		t.Helper()
+		url := fmt.Sprintf("/api/v1/subscribers/%s/schedules/%s/groups", subID, schID)
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("failed to execute GET request: %v", err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("failed to read response body: %v", err)
+		}
+		return resp.StatusCode, body
+	}
+
+	countLinks := func(subID, schID string) int {
+		t.Helper()
+		var cnt int
+		err := dbConn.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM pc_group_schedules WHERE subscriber_id = $1 AND schedule_id = $2", subID, schID).Scan(&cnt)
+		if err != nil {
+			t.Fatalf("failed to count links: %v", err)
+		}
+		return cnt
+	}
+
+	getPolicyHash := func(subID string) string {
+		t.Helper()
+		var hash string
+		err := dbConn.Pool.QueryRow(ctx, "SELECT policy_hash FROM pc_policy_state WHERE subscriber_id = $1", subID).Scan(&hash)
+		if err != nil {
+			t.Fatalf("failed to read policy_hash: %v", err)
+		}
+		return hash
+	}
+
+	t.Run("ValidationErrors", func(t *testing.T) {
+		subID := uuid.New().String()
+		schID := uuid.New().String()
+		grpID := uuid.New().String()
+		insertSchedule(subID, schID, "Val Sch", 1)
+		insertGroup(subID, grpID, "Val Grp", 1)
+
+		var twentyOne []string
+		for i := 0; i < 21; i++ {
+			twentyOne = append(twentyOne, fmt.Sprintf("%q", uuid.New().String()))
+		}
+
+		cases := []struct {
+			name    string
+			sub     string
+			sch     string
+			payload string
+		}{
+			{"invalid subscriber UUID", "not-a-uuid", schID, fmt.Sprintf(`{"group_ids":[%q]}`, grpID)},
+			{"invalid schedule UUID", subID, "not-a-uuid", fmt.Sprintf(`{"group_ids":[%q]}`, grpID)},
+			{"malformed JSON", subID, schID, `{invalid`},
+			{"missing group_ids", subID, schID, `{}`},
+			{"null group_ids", subID, schID, `{"group_ids":null}`},
+			{"empty group_ids", subID, schID, `{"group_ids":[]}`},
+			{"unknown extra field", subID, schID, fmt.Sprintf(`{"group_ids":[%q],"extra":1}`, grpID)},
+			{"singular group_id field", subID, schID, fmt.Sprintf(`{"group_id":%q}`, grpID)},
+			{"invalid UUID entry", subID, schID, `{"group_ids":["not-a-uuid"]}`},
+			{"null entry", subID, schID, `{"group_ids":[null]}`},
+			{"duplicate UUID", subID, schID, fmt.Sprintf(`{"group_ids":[%q,%q]}`, grpID, grpID)},
+			{"case-insensitive duplicate UUID", subID, schID, fmt.Sprintf(`{"group_ids":[%q,%q]}`, strings.ToLower(grpID), strings.ToUpper(grpID))},
+			{"exceeds max bulk limit of 20", subID, schID, fmt.Sprintf(`{"group_ids":[%s]}`, strings.Join(twentyOne, ","))},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				status, _ := doPost(tc.sub, tc.sch, tc.payload)
+				if status != http.StatusBadRequest {
+					t.Errorf("expected 400, got %d", status)
+				}
+			})
+		}
+		if got := countLinks(subID, schID); got != 0 {
+			t.Errorf("expected 0 links after validation failures, got %d", got)
+		}
+	})
+
+	t.Run("NotFoundAndAtomicity", func(t *testing.T) {
+		subA := uuid.New().String()
+		subB := uuid.New().String()
+		schA := uuid.New().String()
+		schB := uuid.New().String()
+		grpA := uuid.New().String()
+		grpB := uuid.New().String()
+
+		insertSchedule(subA, schA, "Sch A", 1)
+		insertSchedule(subB, schB, "Sch B", 1)
+		insertGroup(subA, grpA, "Grp A", 1)
+		insertGroup(subB, grpB, "Grp B", 1)
+
+		// Missing schedule
+		if status, _ := doPost(subA, uuid.New().String(), fmt.Sprintf(`{"group_ids":[%q]}`, grpA)); status != http.StatusNotFound {
+			t.Errorf("expected 404 for missing schedule, got %d", status)
+		}
+
+		// Cross-subscriber schedule
+		if status, _ := doPost(subA, schB, fmt.Sprintf(`{"group_ids":[%q]}`, grpA)); status != http.StatusNotFound {
+			t.Errorf("expected 404 for cross-subscriber schedule, got %d", status)
+		}
+
+		// Mix of valid + missing group (must rollback atomically)
+		if status, _ := doPost(subA, schA, fmt.Sprintf(`{"group_ids":[%q,%q]}`, grpA, uuid.New().String())); status != http.StatusNotFound {
+			t.Errorf("expected 404 for missing group in batch, got %d", status)
+		}
+		if got := countLinks(subA, schA); got != 0 {
+			t.Fatalf("expected atomic rollback (0 links), got %d", got)
+		}
+
+		// Mix of own + cross-subscriber group (must rollback atomically)
+		if status, _ := doPost(subA, schA, fmt.Sprintf(`{"group_ids":[%q,%q]}`, grpA, grpB)); status != http.StatusNotFound {
+			t.Errorf("expected 404 for cross-subscriber group in batch, got %d", status)
+		}
+		if got := countLinks(subA, schA); got != 0 {
+			t.Fatalf("expected atomic rollback (0 links), got %d", got)
+		}
+	})
+
+	t.Run("AppendAndIdempotencyAndPolicyHash", func(t *testing.T) {
+		subID := uuid.New().String()
+		schID := uuid.New().String()
+		grp1 := uuid.New().String()
+		grp2 := uuid.New().String()
+		grp3 := uuid.New().String()
+
+		insertSchedule(subID, schID, "Bedtime", 1)
+		insertGroup(subID, grp1, "Kids", 1)
+		insertGroup(subID, grp2, "Teens", 2)
+		insertGroup(subID, grp3, "Guests", 3)
+		insertDevice(subID, grp1, "00:11:22:33:55:01")
+		insertDevice(subID, grp2, "00:11:22:33:55:02")
+
+		// 1. Link grp1
+		status1, body1 := doPost(subID, schID, fmt.Sprintf(`{"group_ids":[%q]}`, strings.ToUpper(grp1)))
+		if status1 != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", status1, string(body1))
+		}
+		var resp1 models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body1, &resp1); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		if len(resp1.Links) != 1 || resp1.Links[0].GroupID != grp1 || resp1.Links[0].ScheduleID != schID {
+			t.Fatalf("unexpected links: %+v", resp1.Links)
+		}
+		if len(resp1.ConfigRaw) == 0 {
+			t.Errorf("expected non-empty config-raw")
+		}
+		hash1 := getPolicyHash(subID)
+		createdAt1 := resp1.Links[0].CreatedAt
+
+		// 2. Full idempotent retry: policy_hash must stay unchanged, created_at preserved, config-raw still returned
+		status2, body2 := doPost(subID, schID, fmt.Sprintf(`{"group_ids":[%q]}`, grp1))
+		if status2 != http.StatusOK {
+			t.Fatalf("expected 200 on idempotent retry, got %d: %s", status2, string(body2))
+		}
+		var resp2 models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body2, &resp2); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		if !resp2.Links[0].CreatedAt.Equal(createdAt1) {
+			t.Errorf("expected created_at preserved (%v), got %v", createdAt1, resp2.Links[0].CreatedAt)
+		}
+		if len(resp2.ConfigRaw) == 0 {
+			t.Errorf("expected effective config-raw on idempotent retry")
+		}
+		if hash2 := getPolicyHash(subID); hash2 != hash1 {
+			t.Errorf("expected policy_hash unchanged on no-op retry (%s != %s)", hash2, hash1)
+		}
+
+		// 3. Partial append: [grp1 (existing), grp2 (new), grp3 (new)]
+		status3, body3 := doPost(subID, schID, fmt.Sprintf(`{"group_ids":[%q,%q,%q]}`, grp1, grp2, grp3))
+		if status3 != http.StatusOK {
+			t.Fatalf("expected 200 on append, got %d: %s", status3, string(body3))
+		}
+		var resp3 models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body3, &resp3); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		if len(resp3.Links) != 3 {
+			t.Fatalf("expected 3 links, got %d", len(resp3.Links))
+		}
+		if !resp3.Links[0].CreatedAt.Equal(createdAt1) {
+			t.Errorf("expected existing link created_at preserved")
+		}
+		if hash3 := getPolicyHash(subID); hash3 == hash1 {
+			t.Errorf("expected policy_hash to update when new links are added")
+		}
+
+		// 4. Verify GET returns all 3 groups
+		getStatus, getBody := doGet(subID, schID)
+		if getStatus != http.StatusOK {
+			t.Fatalf("expected 200 from GET, got %d: %s", getStatus, string(getBody))
+		}
+		var groups []models.GroupWithDeviceCount
+		if err := json.Unmarshal(getBody, &groups); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		if len(groups) != 3 {
+			t.Fatalf("expected 3 linked groups from GET, got %d", len(groups))
+		}
+	})
+}

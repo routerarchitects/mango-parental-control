@@ -102,6 +102,11 @@ type GroupScheduleReplaceRequest struct {
 	ScheduleIDs *[]string `json:"schedule_ids"`
 }
 
+// ScheduleGroupLinkRequest payload for POST /api/v1/subscribers/{subscriber_id}/schedules/{schedule_id}/groups
+type ScheduleGroupLinkRequest struct {
+	GroupIDs []string `json:"group_ids"`
+}
+
 // ConfigRawCommand is a 2- or 3-element array of strings
 type ConfigRawCommand []string
 
@@ -142,6 +147,13 @@ type GroupScheduleWriteResponse struct {
 
 // GroupScheduleReplaceResponse represents links list + ConfigRawResponse fields inline
 type GroupScheduleReplaceResponse struct {
+	Links     []GroupScheduleLink `json:"links"`
+	ConfigRaw []ConfigRawCommand  `json:"config-raw"`
+}
+
+// ScheduleGroupLinkResponse represents links list + ConfigRawResponse fields inline
+// for POST /api/v1/subscribers/{subscriber_id}/schedules/{schedule_id}/groups.
+type ScheduleGroupLinkResponse struct {
 	Links     []GroupScheduleLink `json:"links"`
 	ConfigRaw []ConfigRawCommand  `json:"config-raw"`
 }

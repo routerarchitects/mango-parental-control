@@ -1612,6 +1612,212 @@ func (h *ServiceHandler) ListScheduleGroups(c fiber.Ctx) error {
 	return c.JSON(groups)
 }
 
+// maxBulkGroups is the maximum number of group IDs allowed in a single bulk schedule-group link request.
+const maxBulkGroups = 20
+
+var errScheduleNotFound = errors.New("schedule_not_found")
+
+type scheduleGroupLinkResult struct {
+	links     []models.GroupScheduleLink
+	configRaw []models.ConfigRawCommand
+}
+
+func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID string, groupIDs []string) (*scheduleGroupLinkResult, error) {
+	tx, err := h.DB.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var scheduleExists bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pc_schedules WHERE subscriber_id = $1 AND id = $2)", subID, schID).Scan(&scheduleExists); err != nil {
+		return nil, err
+	}
+	if !scheduleExists {
+		return nil, errScheduleNotFound
+	}
+
+	// Verify all requested groups exist and belong to this subscriber in a single query.
+	gRows, err := tx.Query(ctx, `
+		SELECT id::text
+		FROM pc_groups
+		WHERE subscriber_id = $1 AND id = ANY($2::uuid[])
+	`, subID, groupIDs)
+	if err != nil {
+		return nil, err
+	}
+	foundGroups := make(map[string]bool, len(groupIDs))
+	for gRows.Next() {
+		var id string
+		if err := gRows.Scan(&id); err != nil {
+			gRows.Close()
+			return nil, err
+		}
+		foundGroups[strings.ToLower(id)] = true
+	}
+	gRows.Close()
+	if err := gRows.Err(); err != nil {
+		return nil, err
+	}
+	if len(foundGroups) != len(groupIDs) {
+		return nil, errGroupNotFound
+	}
+
+	// Load existing links for this schedule in a single query so already-linked groups remain idempotent.
+	existingRows, err := tx.Query(ctx, `
+		SELECT group_id::text, created_at
+		FROM pc_group_schedules
+		WHERE subscriber_id = $1 AND schedule_id = $2 AND group_id = ANY($3::uuid[])
+	`, subID, schID, groupIDs)
+	if err != nil {
+		return nil, err
+	}
+	existingLinks := make(map[string]time.Time, len(groupIDs))
+	for existingRows.Next() {
+		var gid string
+		var createdAt time.Time
+		if err := existingRows.Scan(&gid, &createdAt); err != nil {
+			existingRows.Close()
+			return nil, err
+		}
+		existingLinks[strings.ToLower(gid)] = createdAt
+	}
+	existingRows.Close()
+	if err := existingRows.Err(); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	newCount := 0
+	resultLinks := make([]models.GroupScheduleLink, 0, len(groupIDs))
+
+	for _, gID := range groupIDs {
+		if createdAt, ok := existingLinks[gID]; ok {
+			resultLinks = append(resultLinks, models.GroupScheduleLink{
+				SubscriberID: subID,
+				GroupID:      gID,
+				ScheduleID:   schID,
+				CreatedAt:    createdAt,
+			})
+			continue
+		}
+
+		var insertedAt time.Time
+		err := tx.QueryRow(ctx, `
+			INSERT INTO pc_group_schedules (subscriber_id, group_id, schedule_id, created_at)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (subscriber_id, group_id, schedule_id) DO NOTHING
+			RETURNING created_at
+		`, subID, gID, schID, now).Scan(&insertedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Concurrent request inserted the link; fetch existing timestamp to stay idempotent.
+			if qErr := tx.QueryRow(ctx, `
+				SELECT created_at
+				FROM pc_group_schedules
+				WHERE subscriber_id = $1 AND group_id = $2 AND schedule_id = $3
+			`, subID, gID, schID).Scan(&insertedAt); qErr != nil {
+				return nil, qErr
+			}
+		} else if err != nil {
+			return nil, err
+		} else {
+			newCount++
+		}
+
+		resultLinks = append(resultLinks, models.GroupScheduleLink{
+			SubscriberID: subID,
+			GroupID:      gID,
+			ScheduleID:   schID,
+			CreatedAt:    insertedAt,
+		})
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	var cfgRaw []models.ConfigRawCommand
+	if newCount > 0 {
+		cfgRaw, _, err = handleConfigRaw(ctx, h.DB, subID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Idempotent retry: keep policy_hash unchanged, but return effective config-raw
+		// so the caller can reconcile a previous delivery failure.
+		cfgRaw, err = renderConfigRaw(ctx, h.DB, subID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return &scheduleGroupLinkResult{
+		links:     resultLinks,
+		configRaw: cfgRaw,
+	}, nil
+}
+
+func (h *ServiceHandler) LinkScheduleGroups(c fiber.Ctx) error {
+	subUUID, err := uuid.Parse(c.Params("subscriber_id"))
+	if err != nil {
+		return sendError(c, fiber.StatusBadRequest, "invalid_request", "Invalid UUID format", nil)
+	}
+	schUUID, err := uuid.Parse(c.Params("schedule_id"))
+	if err != nil {
+		return sendError(c, fiber.StatusBadRequest, "invalid_request", "Invalid UUID format", nil)
+	}
+	subID := subUUID.String()
+	schID := schUUID.String()
+
+	var req models.ScheduleGroupLinkRequest
+	if err := c.Bind().JSON(&req); err != nil {
+		return sendError(c, fiber.StatusBadRequest, "invalid_request", "Malformed JSON body", nil)
+	}
+
+	if err := validateExtraFields(c.Body(), []string{"group_ids"}); err != nil {
+		return sendError(c, fiber.StatusBadRequest, "invalid_request", err.Error(), nil)
+	}
+
+	if len(req.GroupIDs) == 0 {
+		return sendError(c, fiber.StatusBadRequest, "invalid_request", "group_ids is required and must contain at least one group ID", nil)
+	}
+
+	if len(req.GroupIDs) > maxBulkGroups {
+		return sendError(c, fiber.StatusBadRequest, "invalid_request", fmt.Sprintf("group_ids cannot contain more than %d groups", maxBulkGroups), nil)
+	}
+
+	normalizedGroupIDs := make([]string, 0, len(req.GroupIDs))
+	seen := make(map[string]bool, len(req.GroupIDs))
+	for _, rawID := range req.GroupIDs {
+		parsed, err := uuid.Parse(rawID)
+		if err != nil {
+			return sendError(c, fiber.StatusBadRequest, "invalid_request", "Invalid group UUID format", nil)
+		}
+		norm := parsed.String()
+		if seen[norm] {
+			return sendError(c, fiber.StatusBadRequest, "invalid_request", "Duplicate group_id in group_ids", nil)
+		}
+		seen[norm] = true
+		normalizedGroupIDs = append(normalizedGroupIDs, norm)
+	}
+
+	res, err := h.linkGroupsToSchedule(c.Context(), subID, schID, normalizedGroupIDs)
+	if err != nil {
+		if errors.Is(err, errScheduleNotFound) {
+			return sendError(c, fiber.StatusNotFound, "schedule_not_found", "Schedule not found", nil)
+		}
+		if errors.Is(err, errGroupNotFound) {
+			return sendError(c, fiber.StatusNotFound, "group_not_found", "Group not found", nil)
+		}
+		return sendError(c, fiber.StatusInternalServerError, "storage_failure", err.Error(), nil)
+	}
+
+	return c.JSON(models.ScheduleGroupLinkResponse{
+		Links:     res.links,
+		ConfigRaw: res.configRaw,
+	})
+}
+
 // Group-Schedule Link Endpoints
 
 func (h *ServiceHandler) ListLinkedSchedules(c fiber.Ctx) error {
