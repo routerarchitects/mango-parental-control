@@ -1613,7 +1613,7 @@ const maxBulkGroups = 20
 const maxConcurrentLinkRetries = 2
 
 var (
-	errScheduleNotFound         = errors.New("schedule_not_found")
+	errScheduleNotFound       = errors.New("schedule_not_found")
 	errConcurrentLinkConflict = errors.New("concurrent_link_conflict")
 )
 
