@@ -543,12 +543,7 @@ func renderConfigRaw(ctx context.Context, dbConn *db.Database, subscriberID stri
 	return finalCommands, nil
 }
 
-func handleConfigRaw(ctx context.Context, dbConn *db.Database, subscriberID string) ([]models.ConfigRawCommand, bool, error) {
-	commands, err := renderConfigRaw(ctx, dbConn, subscriberID)
-	if err != nil {
-		return nil, false, err
-	}
-
+func reconcilePolicyHash(ctx context.Context, dbConn *db.Database, subscriberID string, commands []models.ConfigRawCommand) (bool, error) {
 	var newHash string
 	if len(commands) > 0 {
 		hBytes, _ := json.Marshal(commands)
@@ -566,13 +561,10 @@ func handleConfigRaw(ctx context.Context, dbConn *db.Database, subscriberID stri
 		ON CONFLICT (subscriber_id) DO NOTHING
 	`, subscriberID, newHash)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	if tag.RowsAffected() == 1 {
-		if len(commands) > 0 {
-			return commands, true, nil
-		}
-		return nil, false, nil
+		return len(commands) > 0, nil
 	}
 
 	tag, err = dbConn.Pool.Exec(ctx, `
@@ -581,15 +573,28 @@ func handleConfigRaw(ctx context.Context, dbConn *db.Database, subscriberID stri
 		WHERE subscriber_id = $1 AND policy_hash IS DISTINCT FROM $2
 	`, subscriberID, newHash)
 	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func handleConfigRaw(ctx context.Context, dbConn *db.Database, subscriberID string) ([]models.ConfigRawCommand, bool, error) {
+	commands, err := renderConfigRaw(ctx, dbConn, subscriberID)
+	if err != nil {
 		return nil, false, err
 	}
-	if tag.RowsAffected() == 1 {
-		if len(commands) == 0 {
-			return []models.ConfigRawCommand{}, true, nil
-		}
-		return commands, true, nil
+
+	changed, err := reconcilePolicyHash(ctx, dbConn, subscriberID, commands)
+	if err != nil {
+		return nil, false, err
 	}
-	return nil, false, nil
+	if !changed {
+		return nil, false, nil
+	}
+	if len(commands) == 0 {
+		return []models.ConfigRawCommand{}, true, nil
+	}
+	return commands, true, nil
 }
 
 type ServiceHandler struct {
@@ -1758,22 +1763,18 @@ func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID 
 		return nil, err
 	}
 
-	// Always reconcile pc_policy_state so a retry after a post-commit hash write failure
-	// repairs any stale policy_hash. When the hash already matches (e.g., retry after a
-	// prior gateway delivery failure), fall back to renderConfigRaw so the caller still
-	// receives the effective snapshot.
-	cfgRaw, changed, err := handleConfigRaw(ctx, h.DB, subID)
+	// Render config-raw once and reconcile pc_policy_state against that exact snapshot so
+	// retries after post-commit hash write failures repair stale hashes without a second
+	// 5-table render, while still returning the effective snapshot when the hash matches.
+	cfgRaw, err := renderConfigRaw(ctx, h.DB, subID)
 	if err != nil {
 		return nil, err
 	}
-	if !changed {
-		cfgRaw, err = renderConfigRaw(ctx, h.DB, subID)
-		if err != nil {
-			return nil, err
-		}
-		if cfgRaw == nil {
-			cfgRaw = []models.ConfigRawCommand{}
-		}
+	if _, err := reconcilePolicyHash(ctx, h.DB, subID, cfgRaw); err != nil {
+		return nil, err
+	}
+	if cfgRaw == nil {
+		cfgRaw = []models.ConfigRawCommand{}
 	}
 
 	return &scheduleGroupLinkResult{
