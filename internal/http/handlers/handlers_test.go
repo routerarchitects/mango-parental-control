@@ -1,12 +1,19 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/routerarchitects/mango-parental-control/internal/config"
+	"github.com/routerarchitects/mango-parental-control/internal/db"
 	"github.com/routerarchitects/mango-parental-control/internal/models"
 )
 
@@ -317,4 +324,191 @@ func TestGroupModelSerialization(t *testing.T) {
 	if _, exists := writeRespMap["device_count"]; exists {
 		t.Errorf("GroupWriteResponse must NOT contain device_count, got: %v", writeRespMap["device_count"])
 	}
+}
+
+func TestLinkGroupsToScheduleConcurrentConflictRollbackAndRetry(t *testing.T) {
+	if os.Getenv("STORAGE_TYPE_POSTGRESQL_PORT") == "" && os.Getenv("STORAGE_TYPE_POSTGRESQL_HOST") == "" {
+		// Still try connecting using defaults if available, skip if DB is unreachable
+	}
+	_ = os.Setenv("DISCOVERY_TOPIC", "service_events")
+	_ = os.Setenv("SERVICE_TYPE", "mango-parental-control")
+	_ = os.Setenv("SYSTEM_URI_PRIVATE", "https://localhost:17008")
+	_ = os.Setenv("SYSTEM_URI_PUBLIC", "https://localhost:16008")
+	_ = os.Setenv("SERVICE_NAME", "mango-parental-control")
+	_ = os.Setenv("SERVICE_VERSION", "dev")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Skipf("skipping test; failed to load config: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	dbConn, err := db.Connect(context.Background(), cfg.Database, logger)
+	if err != nil {
+		t.Skipf("skipping test; failed to connect to test db: %v", err)
+	}
+	defer dbConn.Close()
+
+	schemaDir := "../../../db/schema"
+	if err := dbConn.RunMigrations(context.Background(), schemaDir); err != nil {
+		t.Skipf("skipping test; failed to run migrations: %v", err)
+	}
+
+	ctx := context.Background()
+	h := NewServiceHandler(dbConn)
+
+	setupFixtures := func(subID, schID, grpA, grpB string) {
+		t.Helper()
+		_, err := dbConn.Pool.Exec(ctx, `
+			INSERT INTO pc_schedules (id, subscriber_id, config_index, name, enabled, action_type, target_kind, start_minute, stop_minute, weekdays, created_at, updated_at)
+			VALUES ($1, $2, 1, 'Conflict Test Sch', true, 'BLOCK', 'INTERNET', 60, 120, ARRAY[0,1,2,3,4,5,6]::smallint[], now(), now())
+		`, schID, subID)
+		if err != nil {
+			t.Fatalf("failed to insert schedule: %v", err)
+		}
+		for idx, gid := range []string{grpA, grpB} {
+			_, err := dbConn.Pool.Exec(ctx, `
+				INSERT INTO pc_groups (id, subscriber_id, config_index, name, created_at, updated_at)
+				VALUES ($1, $2, $3, $4, now(), now())
+			`, gid, subID, idx+1, "Grp "+gid[:8])
+			if err != nil {
+				t.Fatalf("failed to insert group: %v", err)
+			}
+			_, err = dbConn.Pool.Exec(ctx, `
+				INSERT INTO pc_group_devices (subscriber_id, group_id, client_mac, created_at, updated_at)
+				VALUES ($1, $2, $3::macaddr, now(), now())
+			`, subID, gid, "00:11:22:33:99:0"+string(rune('1'+idx)))
+			if err != nil {
+				t.Fatalf("failed to insert device: %v", err)
+			}
+		}
+	}
+
+	t.Run("ExhaustedConflictRollsBackFreshInsertsAndSkipsPolicyHash", func(t *testing.T) {
+		subID := uuid.New().String()
+		schID := uuid.New().String()
+		grpA := uuid.New().String()
+		grpB := uuid.New().String()
+		setupFixtures(subID, schID, grpA, grpB)
+
+		attempts := 0
+		hooks := linkGroupsTestHooks{
+			afterExistingLookup: func() {
+				attempts++
+				// Concurrent session inserts grpA before tx runs INSERT ... ON CONFLICT
+				_, err := dbConn.Pool.Exec(ctx, `
+					INSERT INTO pc_group_schedules (subscriber_id, group_id, schedule_id, created_at)
+					VALUES ($1, $2, $3, now())
+				`, subID, grpA, schID)
+				if err != nil {
+					t.Fatalf("concurrent insert failed: %v", err)
+				}
+			},
+			fetchUnresolved: func(fCtx context.Context, tx pgx.Tx, sID, scID string, unresolvedIDs []string) (map[string]time.Time, error) {
+				// Concurrent unlink removes grpA before the follow-up SELECT runs
+				_, err := dbConn.Pool.Exec(fCtx, `
+					DELETE FROM pc_group_schedules
+					WHERE subscriber_id = $1 AND group_id = $2 AND schedule_id = $3
+				`, sID, grpA, scID)
+				if err != nil {
+					t.Fatalf("concurrent delete failed: %v", err)
+				}
+				return fetchUnresolvedGroupLinks(fCtx, tx, sID, scID, unresolvedIDs)
+			},
+		}
+
+		res, err := h.linkGroupsToScheduleWithHooks(ctx, subID, schID, []string{grpB, grpA}, hooks)
+		if !errors.Is(err, errConcurrentLinkConflict) {
+			t.Fatalf("expected errConcurrentLinkConflict, got err=%v res=%+v", err, res)
+		}
+		if attempts != maxConcurrentLinkRetries+1 {
+			t.Errorf("expected %d attempts, got %d", maxConcurrentLinkRetries+1, attempts)
+		}
+
+		// Fresh insert grpB must be rolled back (0 links persisted)
+		var linkCount int
+		if err := dbConn.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM pc_group_schedules WHERE subscriber_id = $1", subID).Scan(&linkCount); err != nil {
+			t.Fatalf("failed to count links: %v", err)
+		}
+		if linkCount != 0 {
+			t.Fatalf("expected fresh inserts rolled back (0 rows), got %d", linkCount)
+		}
+
+		// pc_policy_state must remain untouched (no hash write / gateway config)
+		var stateCount int
+		if err := dbConn.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM pc_policy_state WHERE subscriber_id = $1", subID).Scan(&stateCount); err != nil {
+			t.Fatalf("failed to count policy state: %v", err)
+		}
+		if stateCount != 0 {
+			t.Fatalf("expected pc_policy_state untouched (0 rows), got %d", stateCount)
+		}
+	})
+
+	t.Run("TransientConflictSucceedsOnRetryWithPreservedOrderAndTimestamps", func(t *testing.T) {
+		subID := uuid.New().String()
+		schID := uuid.New().String()
+		grpA := uuid.New().String()
+		grpB := uuid.New().String()
+		setupFixtures(subID, schID, grpA, grpB)
+
+		attempt := 0
+		hooks := linkGroupsTestHooks{
+			afterExistingLookup: func() {
+				attempt++
+				if attempt == 1 {
+					_, err := dbConn.Pool.Exec(ctx, `
+						INSERT INTO pc_group_schedules (subscriber_id, group_id, schedule_id, created_at)
+						VALUES ($1, $2, $3, now())
+					`, subID, grpA, schID)
+					if err != nil {
+						t.Fatalf("concurrent insert failed: %v", err)
+					}
+				}
+			},
+			fetchUnresolved: func(fCtx context.Context, tx pgx.Tx, sID, scID string, unresolvedIDs []string) (map[string]time.Time, error) {
+				if attempt == 1 {
+					_, err := dbConn.Pool.Exec(fCtx, `
+						DELETE FROM pc_group_schedules
+						WHERE subscriber_id = $1 AND group_id = $2 AND schedule_id = $3
+					`, sID, grpA, scID)
+					if err != nil {
+						t.Fatalf("concurrent delete failed: %v", err)
+					}
+				}
+				return fetchUnresolvedGroupLinks(fCtx, tx, sID, scID, unresolvedIDs)
+			},
+		}
+
+		// Request order [grpB, grpA] must be preserved on retry success
+		res, err := h.linkGroupsToScheduleWithHooks(ctx, subID, schID, []string{grpB, grpA}, hooks)
+		if err != nil {
+			t.Fatalf("expected retry to succeed, got err=%v", err)
+		}
+		if attempt != 2 {
+			t.Errorf("expected success on attempt 2, got %d", attempt)
+		}
+		if len(res.links) != 2 {
+			t.Fatalf("expected 2 links, got %d", len(res.links))
+		}
+		if res.links[0].GroupID != grpB || res.links[1].GroupID != grpA {
+			t.Fatalf("expected request order [%s, %s], got [%s, %s]", grpB, grpA, res.links[0].GroupID, res.links[1].GroupID)
+		}
+		for _, l := range res.links {
+			if l.CreatedAt.IsZero() {
+				t.Fatalf("expected non-zero CreatedAt for group %s", l.GroupID)
+			}
+			var dbCreatedAt time.Time
+			if err := dbConn.Pool.QueryRow(ctx, `
+				SELECT created_at FROM pc_group_schedules
+				WHERE subscriber_id = $1 AND group_id = $2 AND schedule_id = $3
+			`, subID, l.GroupID, schID).Scan(&dbCreatedAt); err != nil {
+				t.Fatalf("failed to read persisted created_at for %s: %v", l.GroupID, err)
+			}
+			if !l.CreatedAt.Equal(dbCreatedAt) {
+				t.Errorf("group %s response CreatedAt (%v) != DB (%v)", l.GroupID, l.CreatedAt, dbCreatedAt)
+			}
+		}
+		if len(res.configRaw) == 0 {
+			t.Errorf("expected non-empty config-raw on retry success")
+		}
+	})
 }

@@ -3723,4 +3723,98 @@ func TestLinkScheduleGroups(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("EmptyGroupAndDisabledScheduleReturnNullConfigRaw", func(t *testing.T) {
+		assertConfigRawNull := func(label string, body []byte) {
+			t.Helper()
+			var rawMap map[string]json.RawMessage
+			if err := json.Unmarshal(body, &rawMap); err != nil {
+				t.Fatalf("%s: failed to unmarshal raw JSON: %v", label, err)
+			}
+			val, present := rawMap["config-raw"]
+			if !present {
+				t.Fatalf("%s: expected config-raw field to be present in JSON, body=%s", label, string(body))
+			}
+			if strings.TrimSpace(string(val)) != "null" {
+				t.Fatalf("%s: expected literal config-raw: null, got %s", label, string(val))
+			}
+		}
+
+		// Case 1: empty group (no devices, no other effective policy) -> initial + retry return "config-raw": null
+		sub1 := uuid.New().String()
+		sch1 := uuid.New().String()
+		emptyGrp := uuid.New().String()
+		insertSchedule(sub1, sch1, "Enabled No Device Sch", 1)
+		insertGroup(sub1, emptyGrp, "Empty Group", 1)
+
+		st, body := doPost(sub1, sch1, fmt.Sprintf(`{"group_ids":[%q]}`, emptyGrp))
+		if st != http.StatusOK {
+			t.Fatalf("empty group initial POST failed: %d %s", st, string(body))
+		}
+		assertConfigRawNull("empty group initial", body)
+		var emptyInit models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body, &emptyInit); err != nil || len(emptyInit.Links) != 1 {
+			t.Fatalf("empty group initial: expected 1 link, err=%v body=%s", err, string(body))
+		}
+		if h := getPolicyHash(sub1); h != "" {
+			t.Fatalf("empty group initial: expected empty policy_hash, got %q", h)
+		}
+
+		// Retry empty group assignment -> still "config-raw": null, created_at unchanged
+		st, body = doPost(sub1, sch1, fmt.Sprintf(`{"group_ids":[%q]}`, emptyGrp))
+		if st != http.StatusOK {
+			t.Fatalf("empty group retry POST failed: %d %s", st, string(body))
+		}
+		assertConfigRawNull("empty group retry", body)
+		var emptyRetry models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body, &emptyRetry); err != nil || len(emptyRetry.Links) != 1 {
+			t.Fatalf("empty group retry: expected 1 link, err=%v body=%s", err, string(body))
+		}
+		if !emptyRetry.Links[0].CreatedAt.Equal(emptyInit.Links[0].CreatedAt) {
+			t.Errorf("empty group retry: expected created_at preserved (%v), got %v",
+				emptyInit.Links[0].CreatedAt, emptyRetry.Links[0].CreatedAt)
+		}
+
+		// Case 2: disabled schedule linked to group WITH a device (no other effective policy) -> initial + retry return "config-raw": null
+		sub2 := uuid.New().String()
+		disabledSch := uuid.New().String()
+		grpWithDev := uuid.New().String()
+		_, err := dbConn.Pool.Exec(ctx, `
+			INSERT INTO pc_schedules (id, subscriber_id, config_index, name, enabled, action_type, target_kind, start_minute, stop_minute, weekdays, created_at, updated_at)
+			VALUES ($1, $2, 1, 'Disabled Schedule', false, 'BLOCK', 'INTERNET', 60, 120, ARRAY[0,1,2,3,4,5,6]::smallint[], now(), now())
+		`, disabledSch, sub2)
+		if err != nil {
+			t.Fatalf("failed to insert disabled schedule: %v", err)
+		}
+		insertGroup(sub2, grpWithDev, "Group With Device", 1)
+		insertDevice(sub2, grpWithDev, "00:11:22:33:88:01")
+
+		st, body = doPost(sub2, disabledSch, fmt.Sprintf(`{"group_ids":[%q]}`, grpWithDev))
+		if st != http.StatusOK {
+			t.Fatalf("disabled schedule initial POST failed: %d %s", st, string(body))
+		}
+		assertConfigRawNull("disabled schedule initial", body)
+		var disInit models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body, &disInit); err != nil || len(disInit.Links) != 1 {
+			t.Fatalf("disabled schedule initial: expected 1 link, err=%v body=%s", err, string(body))
+		}
+		if h := getPolicyHash(sub2); h != "" {
+			t.Fatalf("disabled schedule initial: expected empty policy_hash, got %q", h)
+		}
+
+		// Retry disabled schedule assignment -> still "config-raw": null, created_at unchanged
+		st, body = doPost(sub2, disabledSch, fmt.Sprintf(`{"group_ids":[%q]}`, grpWithDev))
+		if st != http.StatusOK {
+			t.Fatalf("disabled schedule retry POST failed: %d %s", st, string(body))
+		}
+		assertConfigRawNull("disabled schedule retry", body)
+		var disRetry models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body, &disRetry); err != nil || len(disRetry.Links) != 1 {
+			t.Fatalf("disabled schedule retry: expected 1 link, err=%v body=%s", err, string(body))
+		}
+		if !disRetry.Links[0].CreatedAt.Equal(disInit.Links[0].CreatedAt) {
+			t.Errorf("disabled schedule retry: expected created_at preserved (%v), got %v",
+				disInit.Links[0].CreatedAt, disRetry.Links[0].CreatedAt)
+		}
+	})
 }

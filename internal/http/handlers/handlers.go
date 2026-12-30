@@ -1608,14 +1608,69 @@ func (h *ServiceHandler) ListScheduleGroups(c fiber.Ctx) error {
 // maxBulkGroups is the maximum number of group IDs allowed in a single bulk schedule-group link request.
 const maxBulkGroups = 20
 
-var errScheduleNotFound = errors.New("schedule_not_found")
+// maxConcurrentLinkRetries bounds full-transaction retries when a concurrent unlink removes
+// an unresolved link between ON CONFLICT skip and the follow-up timestamp lookup.
+const maxConcurrentLinkRetries = 2
+
+var (
+	errScheduleNotFound         = errors.New("schedule_not_found")
+	errConcurrentLinkConflict = errors.New("concurrent_link_conflict")
+)
 
 type scheduleGroupLinkResult struct {
 	links     []models.GroupScheduleLink
 	configRaw []models.ConfigRawCommand
 }
 
+type unresolvedLinksFetcher func(ctx context.Context, tx pgx.Tx, subID, schID string, unresolvedIDs []string) (map[string]time.Time, error)
+
+type linkGroupsTestHooks struct {
+	afterExistingLookup func()
+	fetchUnresolved     unresolvedLinksFetcher
+}
+
+func fetchUnresolvedGroupLinks(ctx context.Context, tx pgx.Tx, subID, schID string, unresolvedIDs []string) (map[string]time.Time, error) {
+	uRows, err := tx.Query(ctx, `
+		SELECT group_id::text, created_at
+		FROM pc_group_schedules
+		WHERE subscriber_id = $1 AND schedule_id = $2 AND group_id = ANY($3::uuid[])
+	`, subID, schID, unresolvedIDs)
+	if err != nil {
+		return nil, err
+	}
+	resolved := make(map[string]time.Time, len(unresolvedIDs))
+	for uRows.Next() {
+		var gid string
+		var createdAt time.Time
+		if err := uRows.Scan(&gid, &createdAt); err != nil {
+			uRows.Close()
+			return nil, err
+		}
+		resolved[strings.ToLower(gid)] = createdAt
+	}
+	uRows.Close()
+	if err := uRows.Err(); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
 func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID string, groupIDs []string) (*scheduleGroupLinkResult, error) {
+	return h.linkGroupsToScheduleWithHooks(ctx, subID, schID, groupIDs, linkGroupsTestHooks{})
+}
+
+func (h *ServiceHandler) linkGroupsToScheduleWithHooks(ctx context.Context, subID, schID string, groupIDs []string, hooks linkGroupsTestHooks) (*scheduleGroupLinkResult, error) {
+	for attempt := 0; attempt <= maxConcurrentLinkRetries; attempt++ {
+		res, err := h.linkGroupsToScheduleOnce(ctx, subID, schID, groupIDs, hooks)
+		if errors.Is(err, errConcurrentLinkConflict) && attempt < maxConcurrentLinkRetries {
+			continue
+		}
+		return res, err
+	}
+	return nil, errConcurrentLinkConflict
+}
+
+func (h *ServiceHandler) linkGroupsToScheduleOnce(ctx context.Context, subID, schID string, groupIDs []string, hooks linkGroupsTestHooks) (*scheduleGroupLinkResult, error) {
 	tx, err := h.DB.Pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -1680,6 +1735,10 @@ func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID 
 		return nil, err
 	}
 
+	if hooks.afterExistingLookup != nil {
+		hooks.afterExistingLookup()
+	}
+
 	// Insert missing links in deterministic ascending UUID order using a single batch query
 	// to avoid N round trips and prevent deadlocks under concurrent reversed batches.
 	missingIDs := make([]string, 0, len(groupIDs))
@@ -1724,38 +1783,33 @@ func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID 
 			}
 		}
 		if len(unresolvedIDs) > 0 {
-			uRows, err := tx.Query(ctx, `
-				SELECT group_id::text, created_at
-				FROM pc_group_schedules
-				WHERE subscriber_id = $1 AND schedule_id = $2 AND group_id = ANY($3::uuid[])
-			`, subID, schID, unresolvedIDs)
+			fetcher := hooks.fetchUnresolved
+			if fetcher == nil {
+				fetcher = fetchUnresolvedGroupLinks
+			}
+			resolved, err := fetcher(ctx, tx, subID, schID, unresolvedIDs)
 			if err != nil {
 				return nil, err
 			}
-			for uRows.Next() {
-				var gid string
-				var createdAt time.Time
-				if err := uRows.Scan(&gid, &createdAt); err != nil {
-					uRows.Close()
-					return nil, err
-				}
+			for gid, createdAt := range resolved {
 				existingLinks[strings.ToLower(gid)] = createdAt
-			}
-			uRows.Close()
-			if err := uRows.Err(); err != nil {
-				return nil, err
 			}
 		}
 	}
 
-	// Build response links in the caller's original request order.
+	// Build response links in the caller's original request order and verify every
+	// timestamp is present and non-zero before committing the transaction.
 	resultLinks := make([]models.GroupScheduleLink, 0, len(groupIDs))
 	for _, gID := range groupIDs {
+		createdAt, ok := existingLinks[gID]
+		if !ok || createdAt.IsZero() {
+			return nil, errConcurrentLinkConflict
+		}
 		resultLinks = append(resultLinks, models.GroupScheduleLink{
 			SubscriberID: subID,
 			GroupID:      gID,
 			ScheduleID:   schID,
-			CreatedAt:    existingLinks[gID],
+			CreatedAt:    createdAt,
 		})
 	}
 
@@ -1763,18 +1817,24 @@ func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID 
 		return nil, err
 	}
 
-	// Render config-raw once and reconcile pc_policy_state against that exact snapshot so
-	// retries after post-commit hash write failures repair stale hashes without a second
-	// 5-table render, while still returning the effective snapshot when the hash matches.
+	// Render config-raw once and reconcile pc_policy_state against that exact snapshot.
+	// When no commands exist, emit an explicit [] only for an actual transition to empty
+	// policy; otherwise return JSON null so UserPortal treats the call as a no-op with zero
+	// gateway calls. Always return nonempty snapshots so gateway-failure retries can recover.
 	cfgRaw, err := renderConfigRaw(ctx, h.DB, subID)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := reconcilePolicyHash(ctx, h.DB, subID, cfgRaw); err != nil {
+	changed, err := reconcilePolicyHash(ctx, h.DB, subID, cfgRaw)
+	if err != nil {
 		return nil, err
 	}
-	if cfgRaw == nil {
-		cfgRaw = []models.ConfigRawCommand{}
+	if len(cfgRaw) == 0 {
+		if changed {
+			cfgRaw = []models.ConfigRawCommand{}
+		} else {
+			cfgRaw = nil
+		}
 	}
 
 	return &scheduleGroupLinkResult{
@@ -1834,6 +1894,9 @@ func (h *ServiceHandler) LinkScheduleGroups(c fiber.Ctx) error {
 		}
 		if errors.Is(err, errGroupNotFound) {
 			return sendError(c, fiber.StatusNotFound, "group_not_found", "Group not found", nil)
+		}
+		if errors.Is(err, errConcurrentLinkConflict) {
+			return sendError(c, fiber.StatusConflict, "conflict", "Concurrent link modification prevented completing the request; please retry", nil)
 		}
 		return sendError(c, fiber.StatusInternalServerError, "storage_failure", err.Error(), nil)
 	}
