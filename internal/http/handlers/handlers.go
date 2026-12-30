@@ -559,49 +559,37 @@ func handleConfigRaw(ctx context.Context, dbConn *db.Database, subscriberID stri
 		newHash = ""
 	}
 
-	var oldHash string
-	var exists bool
-	err = dbConn.Pool.QueryRow(ctx, "SELECT policy_hash FROM pc_policy_state WHERE subscriber_id = $1", subscriberID).Scan(&oldHash)
+	// Atomically ensure the subscriber row exists without raising 23505 under concurrent writes.
+	tag, err := dbConn.Pool.Exec(ctx, `
+		INSERT INTO pc_policy_state (subscriber_id, policy_hash, updated_at)
+		VALUES ($1, $2, NOW())
+		ON CONFLICT (subscriber_id) DO NOTHING
+	`, subscriberID, newHash)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			exists = false
-		} else {
-			return nil, false, err
-		}
-	} else {
-		exists = true
+		return nil, false, err
 	}
-
-	if !exists {
-		_, err = dbConn.Pool.Exec(ctx, `
-			INSERT INTO pc_policy_state (subscriber_id, policy_hash, updated_at)
-			VALUES ($1, $2, NOW())
-		`, subscriberID, newHash)
-		if err != nil {
-			return nil, false, err
-		}
+	if tag.RowsAffected() == 1 {
 		if len(commands) > 0 {
 			return commands, true, nil
 		}
 		return nil, false, nil
-	} else {
-		if oldHash != newHash {
-			_, err = dbConn.Pool.Exec(ctx, `
-				UPDATE pc_policy_state
-				SET policy_hash = $2, updated_at = NOW()
-				WHERE subscriber_id = $1
-			`, subscriberID, newHash)
-			if err != nil {
-				return nil, false, err
-			}
-			if len(commands) == 0 {
-				return []models.ConfigRawCommand{}, true, nil
-			}
-			return commands, true, nil
-		} else {
-			return nil, false, nil
-		}
 	}
+
+	tag, err = dbConn.Pool.Exec(ctx, `
+		UPDATE pc_policy_state
+		SET policy_hash = $2, updated_at = NOW()
+		WHERE subscriber_id = $1 AND policy_hash IS DISTINCT FROM $2
+	`, subscriberID, newHash)
+	if err != nil {
+		return nil, false, err
+	}
+	if tag.RowsAffected() == 1 {
+		if len(commands) == 0 {
+			return []models.ConfigRawCommand{}, true, nil
+		}
+		return commands, true, nil
+	}
+	return nil, false, nil
 }
 
 type ServiceHandler struct {
@@ -1687,48 +1675,82 @@ func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID 
 		return nil, err
 	}
 
-	now := time.Now().UTC()
-	newCount := 0
-	resultLinks := make([]models.GroupScheduleLink, 0, len(groupIDs))
-
+	// Insert missing links in deterministic ascending UUID order using a single batch query
+	// to avoid N round trips and prevent deadlocks under concurrent reversed batches.
+	missingIDs := make([]string, 0, len(groupIDs))
 	for _, gID := range groupIDs {
-		if createdAt, ok := existingLinks[gID]; ok {
-			resultLinks = append(resultLinks, models.GroupScheduleLink{
-				SubscriberID: subID,
-				GroupID:      gID,
-				ScheduleID:   schID,
-				CreatedAt:    createdAt,
-			})
-			continue
+		if _, ok := existingLinks[gID]; !ok {
+			missingIDs = append(missingIDs, gID)
 		}
+	}
 
-		var insertedAt time.Time
-		err := tx.QueryRow(ctx, `
+	if len(missingIDs) > 0 {
+		now := time.Now().UTC()
+		insRows, err := tx.Query(ctx, `
 			INSERT INTO pc_group_schedules (subscriber_id, group_id, schedule_id, created_at)
-			VALUES ($1, $2, $3, $4)
+			SELECT $1, gid, $2, $3
+			FROM unnest($4::uuid[]) AS gid
+			ORDER BY gid ASC
 			ON CONFLICT (subscriber_id, group_id, schedule_id) DO NOTHING
-			RETURNING created_at
-		`, subID, gID, schID, now).Scan(&insertedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Concurrent request inserted the link; fetch existing timestamp to stay idempotent.
-			if qErr := tx.QueryRow(ctx, `
-				SELECT created_at
-				FROM pc_group_schedules
-				WHERE subscriber_id = $1 AND group_id = $2 AND schedule_id = $3
-			`, subID, gID, schID).Scan(&insertedAt); qErr != nil {
-				return nil, qErr
-			}
-		} else if err != nil {
+			RETURNING group_id::text, created_at
+		`, subID, schID, now, missingIDs)
+		if err != nil {
 			return nil, err
-		} else {
-			newCount++
+		}
+		for insRows.Next() {
+			var gid string
+			var insertedAt time.Time
+			if err := insRows.Scan(&gid, &insertedAt); err != nil {
+				insRows.Close()
+				return nil, err
+			}
+			existingLinks[strings.ToLower(gid)] = insertedAt
+		}
+		insRows.Close()
+		if err := insRows.Err(); err != nil {
+			return nil, err
 		}
 
+		// Collect any links inserted concurrently by another transaction and fetch their timestamps in one query.
+		unresolvedIDs := make([]string, 0)
+		for _, gID := range missingIDs {
+			if _, ok := existingLinks[gID]; !ok {
+				unresolvedIDs = append(unresolvedIDs, gID)
+			}
+		}
+		if len(unresolvedIDs) > 0 {
+			uRows, err := tx.Query(ctx, `
+				SELECT group_id::text, created_at
+				FROM pc_group_schedules
+				WHERE subscriber_id = $1 AND schedule_id = $2 AND group_id = ANY($3::uuid[])
+			`, subID, schID, unresolvedIDs)
+			if err != nil {
+				return nil, err
+			}
+			for uRows.Next() {
+				var gid string
+				var createdAt time.Time
+				if err := uRows.Scan(&gid, &createdAt); err != nil {
+					uRows.Close()
+					return nil, err
+				}
+				existingLinks[strings.ToLower(gid)] = createdAt
+			}
+			uRows.Close()
+			if err := uRows.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Build response links in the caller's original request order.
+	resultLinks := make([]models.GroupScheduleLink, 0, len(groupIDs))
+	for _, gID := range groupIDs {
 		resultLinks = append(resultLinks, models.GroupScheduleLink{
 			SubscriberID: subID,
 			GroupID:      gID,
 			ScheduleID:   schID,
-			CreatedAt:    insertedAt,
+			CreatedAt:    existingLinks[gID],
 		})
 	}
 
@@ -1736,18 +1758,21 @@ func (h *ServiceHandler) linkGroupsToSchedule(ctx context.Context, subID, schID 
 		return nil, err
 	}
 
-	var cfgRaw []models.ConfigRawCommand
-	if newCount > 0 {
-		cfgRaw, _, err = handleConfigRaw(ctx, h.DB, subID)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		// Idempotent retry: keep policy_hash unchanged, but return effective config-raw
-		// so the caller can reconcile a previous delivery failure.
+	// Always reconcile pc_policy_state so a retry after a post-commit hash write failure
+	// repairs any stale policy_hash. When the hash already matches (e.g., retry after a
+	// prior gateway delivery failure), fall back to renderConfigRaw so the caller still
+	// receives the effective snapshot.
+	cfgRaw, changed, err := handleConfigRaw(ctx, h.DB, subID)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
 		cfgRaw, err = renderConfigRaw(ctx, h.DB, subID)
 		if err != nil {
 			return nil, err
+		}
+		if cfgRaw == nil {
+			cfgRaw = []models.ConfigRawCommand{}
 		}
 	}
 

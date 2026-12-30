@@ -10,11 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
+	"github.com/routerarchitects/mango-parental-control/internal/config"
+	"github.com/routerarchitects/mango-parental-control/internal/db"
 	"github.com/routerarchitects/mango-parental-control/internal/http/middleware"
 	"github.com/routerarchitects/mango-parental-control/internal/http/routes"
 	"github.com/routerarchitects/mango-parental-control/internal/models"
@@ -3389,6 +3392,335 @@ func TestLinkScheduleGroups(t *testing.T) {
 		}
 		if len(groups) != 3 {
 			t.Fatalf("expected 3 linked groups from GET, got %d", len(groups))
+		}
+	})
+
+	t.Run("StalePolicyHashRepairOnRetry", func(t *testing.T) {
+		doUnlink := func(subID, grpID, schID string) (int, []byte) {
+			t.Helper()
+			url := fmt.Sprintf("/api/v1/subscribers/%s/groups/%s/schedules/%s", subID, grpID, schID)
+			req := httptest.NewRequest(http.MethodDelete, url, nil)
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatalf("failed to execute DELETE request: %v", err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("failed to read DELETE response body: %v", err)
+			}
+			return resp.StatusCode, body
+		}
+
+		getLinkCreatedAt := func(subID, grpID, schID string) time.Time {
+			t.Helper()
+			var ts time.Time
+			err := dbConn.Pool.QueryRow(ctx, `
+				SELECT created_at
+				FROM pc_group_schedules
+				WHERE subscriber_id = $1 AND group_id = $2 AND schedule_id = $3
+			`, subID, grpID, schID).Scan(&ts)
+			if err != nil {
+				t.Fatalf("failed to fetch persisted created_at: %v", err)
+			}
+			return ts
+		}
+
+		installHashWriteFailTrigger := func(targetSubID string, op string) func() {
+			t.Helper()
+			fnName := "fail_policy_state_" + strings.ReplaceAll(uuid.New().String(), "-", "")
+			trgName := "trg_" + fnName
+			drop := func() {
+				_, _ = dbConn.Pool.Exec(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS %s ON pc_policy_state", trgName))
+				_, _ = dbConn.Pool.Exec(ctx, fmt.Sprintf("DROP FUNCTION IF EXISTS %s()", fnName))
+			}
+			t.Cleanup(drop)
+
+			createFn := fmt.Sprintf(`
+				CREATE FUNCTION %s() RETURNS trigger AS $$
+				BEGIN
+					IF NEW.subscriber_id = '%s'::uuid THEN
+						RAISE EXCEPTION 'simulated pc_policy_state write failure';
+					END IF;
+					RETURN NEW;
+				END;
+				$$ LANGUAGE plpgsql;
+			`, fnName, targetSubID)
+			if _, err := dbConn.Pool.Exec(ctx, createFn); err != nil {
+				t.Fatalf("failed to create trigger function: %v", err)
+			}
+			createTrg := fmt.Sprintf(`
+				CREATE TRIGGER %s BEFORE %s ON pc_policy_state
+				FOR EACH ROW EXECUTE FUNCTION %s();
+			`, trgName, op, fnName)
+			if _, err := dbConn.Pool.Exec(ctx, createTrg); err != nil {
+				t.Fatalf("failed to create trigger: %v", err)
+			}
+			return drop
+		}
+
+		// Case 1: known hash H1 -> fail UPDATE after link commit (500) -> retry repairs H2 -> unlink emits H1
+		subID := uuid.New().String()
+		schID := uuid.New().String()
+		grp1 := uuid.New().String()
+		grp2 := uuid.New().String()
+
+		insertSchedule(subID, schID, "Repair Schedule", 1)
+		insertGroup(subID, grp1, "Repair G1", 1)
+		insertGroup(subID, grp2, "Repair G2", 2)
+		insertDevice(subID, grp1, "00:11:22:33:66:01")
+		insertDevice(subID, grp2, "00:11:22:33:66:02")
+
+		// Establish H1
+		st, body := doPost(subID, schID, fmt.Sprintf(`{"group_ids":[%q]}`, grp1))
+		if st != http.StatusOK {
+			t.Fatalf("setup link grp1 failed: %d %s", st, string(body))
+		}
+		h1 := getPolicyHash(subID)
+
+		// Fail the real pc_policy_state UPDATE during POST grp2 (after pc_group_schedules commits)
+		dropFail1 := installHashWriteFailTrigger(subID, "UPDATE")
+		st, body = doPost(subID, schID, fmt.Sprintf(`{"group_ids":[%q]}`, grp2))
+		dropFail1()
+		if st != http.StatusInternalServerError {
+			t.Fatalf("expected 500 when hash UPDATE fails, got %d: %s", st, string(body))
+		}
+		// Link must already be committed while policy_hash remains stale at H1
+		if cnt := countLinks(subID, schID); cnt != 2 {
+			t.Fatalf("expected grp2 link committed before hash failure (2 rows), got %d", cnt)
+		}
+		createdAtG2 := getLinkCreatedAt(subID, grp2, schID)
+		if gotHash := getPolicyHash(subID); gotHash != h1 {
+			t.Fatalf("expected stale hash H1 (%s) after failed hash write, got %s", h1, gotHash)
+		}
+
+		// Retry identical payload -> must repair hash to H2, preserve created_at, return non-empty snapshot
+		st, body = doPost(subID, schID, fmt.Sprintf(`{"group_ids":[%q]}`, grp2))
+		if st != http.StatusOK {
+			t.Fatalf("retry failed: %d %s", st, string(body))
+		}
+		var retryResp models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body, &retryResp); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		if !retryResp.Links[0].CreatedAt.Equal(createdAtG2) {
+			t.Errorf("expected created_at preserved on repair retry (%v), got %v", createdAtG2, retryResp.Links[0].CreatedAt)
+		}
+		if len(retryResp.ConfigRaw) == 0 {
+			t.Errorf("expected non-empty config-raw on repair retry")
+		}
+		h2 := getPolicyHash(subID)
+		if h2 == h1 || h2 == "" {
+			t.Fatalf("expected policy_hash repaired to new H2 != H1 (%s), got %q", h1, h2)
+		}
+
+		// Unlinking grp2 returns policy to H1 and must emit non-empty config-raw update
+		delSt, delBody := doUnlink(subID, grp2, schID)
+		if delSt != http.StatusOK {
+			t.Fatalf("unlink grp2 failed: %d %s", delSt, string(delBody))
+		}
+		var delResp models.ConfigRawResponse
+		if err := json.Unmarshal(delBody, &delResp); err != nil {
+			t.Fatalf("unmarshal unlink failed: %v", err)
+		}
+		if len(delResp.ConfigRaw) == 0 {
+			t.Fatalf("expected non-empty config-raw when unlinking back to H1, got: %s", string(delBody))
+		}
+		if gotHash := getPolicyHash(subID); gotHash != h1 {
+			t.Errorf("expected policy_hash back at H1 (%s), got %s", h1, gotHash)
+		}
+
+		// Case 2: no hash row yet -> fail INSERT after link commit (500) -> retry repairs hash -> unlink emits explicit []
+		sub2 := uuid.New().String()
+		sch2 := uuid.New().String()
+		grpOnly := uuid.New().String()
+		insertSchedule(sub2, sch2, "Clear Last Rule", 1)
+		insertGroup(sub2, grpOnly, "Only Group", 1)
+		insertDevice(sub2, grpOnly, "00:11:22:33:66:03")
+
+		dropFail2 := installHashWriteFailTrigger(sub2, "INSERT")
+		st, body = doPost(sub2, sch2, fmt.Sprintf(`{"group_ids":[%q]}`, grpOnly))
+		dropFail2()
+		if st != http.StatusInternalServerError {
+			t.Fatalf("expected 500 when initial hash INSERT fails, got %d: %s", st, string(body))
+		}
+		if cnt := countLinks(sub2, sch2); cnt != 1 {
+			t.Fatalf("expected grpOnly link committed before hash failure (1 row), got %d", cnt)
+		}
+		createdAtOnly := getLinkCreatedAt(sub2, grpOnly, sch2)
+		var stateCount int
+		if err := dbConn.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM pc_policy_state WHERE subscriber_id = $1", sub2).Scan(&stateCount); err != nil {
+			t.Fatalf("failed to check pc_policy_state row: %v", err)
+		}
+		if stateCount != 0 {
+			t.Fatalf("expected no pc_policy_state row after failed INSERT, got %d", stateCount)
+		}
+
+		// Retry identical payload -> repairs policy_hash, preserves created_at, returns non-empty snapshot
+		st, body = doPost(sub2, sch2, fmt.Sprintf(`{"group_ids":[%q]}`, grpOnly))
+		if st != http.StatusOK {
+			t.Fatalf("retry grpOnly failed: %d %s", st, string(body))
+		}
+		var retryOnlyResp models.ScheduleGroupLinkResponse
+		if err := json.Unmarshal(body, &retryOnlyResp); err != nil {
+			t.Fatalf("unmarshal retryOnly failed: %v", err)
+		}
+		if !retryOnlyResp.Links[0].CreatedAt.Equal(createdAtOnly) {
+			t.Errorf("expected created_at preserved (%v), got %v", createdAtOnly, retryOnlyResp.Links[0].CreatedAt)
+		}
+		if len(retryOnlyResp.ConfigRaw) == 0 {
+			t.Errorf("expected non-empty config-raw on retryOnly")
+		}
+		hOnly := getPolicyHash(sub2)
+		if hOnly == "" {
+			t.Fatalf("expected non-empty hash repaired after retryOnly")
+		}
+
+		// Unlinking the last rule must emit explicit empty JSON array [] (not null)
+		delSt, delBody = doUnlink(sub2, grpOnly, sch2)
+		if delSt != http.StatusOK {
+			t.Fatalf("unlink grpOnly failed: %d %s", delSt, string(delBody))
+		}
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(delBody, &rawMap); err != nil {
+			t.Fatalf("unmarshal raw unlink failed: %v", err)
+		}
+		if strings.TrimSpace(string(rawMap["config-raw"])) != "[]" {
+			t.Fatalf("expected explicit empty array [] when clearing last rule, got %s", string(rawMap["config-raw"]))
+		}
+		if gotHash := getPolicyHash(sub2); gotHash != "" {
+			t.Errorf("expected empty policy_hash after clearing last rule, got %q", gotHash)
+		}
+	})
+
+	t.Run("ConcurrentReversedBatchesPreserveOrderAndTimestamps", func(t *testing.T) {
+		// Open a second dedicated DB pool so both concurrent requests strictly use separate DB connections.
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("failed to load config for second DB connection: %v", err)
+		}
+		logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+		dbConn2, err := db.Connect(ctx, cfg.Database, logger)
+		if err != nil {
+			t.Fatalf("failed to open second DB connection: %v", err)
+		}
+		defer dbConn2.Close()
+
+		app2 := fiber.New()
+		routes.RegisterPublic(app2, routes.Deps{
+			DB:          dbConn2,
+			AuthHandler: mockAuth,
+			Subsystem:   subsysteroutes.Config{},
+		})
+
+		doPostOn := func(target *fiber.App, subID, schID, payload string) (int, []byte) {
+			t.Helper()
+			url := fmt.Sprintf("/api/v1/subscribers/%s/schedules/%s/groups", subID, schID)
+			req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := target.Test(req)
+			if err != nil {
+				t.Fatalf("failed to execute concurrent POST: %v", err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("failed to read concurrent response body: %v", err)
+			}
+			return resp.StatusCode, body
+		}
+
+		const iterations = 10
+		for i := 0; i < iterations; i++ {
+			subID := uuid.New().String()
+			schID := uuid.New().String()
+			grpA := uuid.New().String()
+			grpB := uuid.New().String()
+			grpC := uuid.New().String()
+
+			insertSchedule(subID, schID, fmt.Sprintf("Conc Sch %d", i), 1)
+			insertGroup(subID, grpA, "Conc G1", 1)
+			insertGroup(subID, grpB, "Conc G2", 2)
+			insertGroup(subID, grpC, "Conc G3", 3)
+			insertDevice(subID, grpA, "00:11:22:33:77:01")
+			insertDevice(subID, grpB, "00:11:22:33:77:02")
+			insertDevice(subID, grpC, "00:11:22:33:77:03")
+
+			forwardPayload := fmt.Sprintf(`{"group_ids":[%q,%q,%q]}`, grpA, grpB, grpC)
+			reversePayload := fmt.Sprintf(`{"group_ids":[%q,%q,%q]}`, grpC, grpB, grpA)
+
+			type result struct {
+				status int
+				body   []byte
+			}
+			results := make([]result, 2)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+
+			go func() {
+				defer wg.Done()
+				<-start
+				st, body := doPostOn(app, subID, schID, forwardPayload)
+				results[0] = result{status: st, body: body}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				st, body := doPostOn(app2, subID, schID, reversePayload)
+				results[1] = result{status: st, body: body}
+			}()
+
+			close(start)
+			wg.Wait()
+
+			if results[0].status != http.StatusOK || results[1].status != http.StatusOK {
+				t.Fatalf("iteration %d: expected both 200 OK, got forward=%d (%s) reverse=%d (%s)",
+					i, results[0].status, string(results[0].body), results[1].status, string(results[1].body))
+			}
+
+			var respFwd, respRev models.ScheduleGroupLinkResponse
+			if err := json.Unmarshal(results[0].body, &respFwd); err != nil {
+				t.Fatalf("unmarshal forward failed: %v", err)
+			}
+			if err := json.Unmarshal(results[1].body, &respRev); err != nil {
+				t.Fatalf("unmarshal reverse failed: %v", err)
+			}
+
+			if len(respFwd.Links) != 3 || len(respRev.Links) != 3 {
+				t.Fatalf("expected 3 links in both responses, got %d and %d", len(respFwd.Links), len(respRev.Links))
+			}
+			if len(respFwd.ConfigRaw) == 0 || len(respRev.ConfigRaw) == 0 {
+				t.Fatalf("iteration %d: expected non-empty config-raw in both responses", i)
+			}
+
+			// Verify each response preserved its own input order.
+			wantFwd := []string{grpA, grpB, grpC}
+			wantRev := []string{grpC, grpB, grpA}
+			fwdTimes := make(map[string]time.Time, 3)
+			revTimes := make(map[string]time.Time, 3)
+			for idx := 0; idx < 3; idx++ {
+				if respFwd.Links[idx].GroupID != wantFwd[idx] {
+					t.Fatalf("iteration %d: forward[%d] = %s, want %s", i, idx, respFwd.Links[idx].GroupID, wantFwd[idx])
+				}
+				if respRev.Links[idx].GroupID != wantRev[idx] {
+					t.Fatalf("iteration %d: reverse[%d] = %s, want %s", i, idx, respRev.Links[idx].GroupID, wantRev[idx])
+				}
+				fwdTimes[respFwd.Links[idx].GroupID] = respFwd.Links[idx].CreatedAt
+				revTimes[respRev.Links[idx].GroupID] = respRev.Links[idx].CreatedAt
+			}
+
+			// Verify persisted timestamps match across both responses.
+			for _, gID := range wantFwd {
+				if !fwdTimes[gID].Equal(revTimes[gID]) {
+					t.Fatalf("iteration %d: group %s timestamp mismatch: fwd=%v rev=%v", i, gID, fwdTimes[gID], revTimes[gID])
+				}
+			}
+
+			// Verify exactly one row per pair exists in DB.
+			if cnt := countLinks(subID, schID); cnt != 3 {
+				t.Fatalf("iteration %d: expected exactly 3 rows in DB, got %d", i, cnt)
+			}
 		}
 	})
 }
